@@ -1,0 +1,108 @@
+# domovoi-plugin.toml — the Jellyfin video-server plugin manifest.
+#
+# NOTE (manifest/code drift rule, design §2.2): everything declared here
+# is cross-checked against what register() actually registers at install
+# time. Code is authoritative — a value mismatch fails the install.
+
+[plugin]
+slug = "jellyfin"
+name = "Jellyfin Video Server"
+version = "1.2.0"
+publisher = "Coders Farm"
+license = "MIT"
+description = "Runs a Jellyfin media server on the Domovoi server (provisioned automatically as a Docker container), adds a Jellyfin tab to the dashboard with live server status and one-click access to the Jellyfin UI, and answers 'is the video server running' by voice. Starting and stopping the server is for an admin, on the Jellyfin tab."
+homepage = "https://github.com/coders-farm-official/domovoi-plugin-jellyfin"
+# 1.3: @device_endpoint (the status probe takes the household token).
+domovoi_api = ">=1.3,<2.0"
+
+[entry_points]
+core = "domovoi_plugin_jellyfin.core"
+web = "domovoi_plugin_jellyfin.web"
+
+[requirements]
+# No Python requirements — all HTTP goes through the SDK's injected client.
+system = [
+  { tool = "docker", required = true, help = "The Jellyfin server runs as a Docker container. Install Docker Desktop (Windows) or Docker Engine and make sure 'docker' is on PATH. Without it the plugin loads degraded: the Jellyfin tab still works against an external server URL." },
+]
+
+[[handlers]]
+name = "jellyfin"
+# 285: anchored-media range, ahead of library's `^is (.+?)$` at 310 so
+# "is the video server running" resolves here (see handler docstring).
+band = 285
+requires_network = "no"
+label = "Jellyfin"
+tone = "media"
+icon = "web/static/icon.svg"
+# What the trust screen shows as "what can I say". "start / stop the video
+# server" are still recognised, only to answer that an admin does that on
+# the Jellyfin tab, so they are not listed.
+corpus = [
+  "is the video server running",
+  "video server status",
+]
+
+# The Docker container this plugin runs, for the core's container guard
+# (Domovoi SDK 1.5; an older core ignores this table). The image is the one
+# a fresh install runs, pinned by digest (provision.PINNED_IMAGE). An
+# install that created its container earlier keeps the image it was
+# created with, and guard.py reports the live name, image and state.
+[[containers]]
+id = "server"
+name = "domovoi-jellyfin"
+image = "jellyfin/jellyfin:12.1@sha256:78d3ea1207d1322471fcac39a614f004f2ccf7e878f95ab2977d752f07e4dd7e"
+required = true
+label = "the Jellyfin server"
+
+# Uninstalling removes the container (SDK 1.22, uninstall.py): only the
+# one labelled org.domovoi.plugin=jellyfin. Keep leaves its volumes; purge
+# deletes them and its network. Media folders are never touched.
+# Disabling still leaves it running.
+# Additive: a core before SDK 1.22 (Domovoi 1.5.0) ignores this table and
+# uninstalls the plugin as before, leaving the server running.
+[uninstall]
+hook = true
+keep = "Stops and removes the Jellyfin container. Its settings, accounts and library database stay on this machine for a reinstall. Your media folders are not touched."
+purge = "Stops and removes the Jellyfin container and deletes its settings, accounts, library database, cache and network. Your media folders are not touched."
+
+[[workers]]
+name = "jellyfin_watchdog"
+kind = "poll"
+[[workers]]
+name = "jellyfin_provision"
+kind = "startup"
+
+[config]
+env_prefix = "JELLYFIN_"
+
+[permissions]
+network = true
+subprocess = true
+filesystem_outside_data = true
+warnings = [
+  "Installs and runs a Jellyfin media server on the Domovoi server as a Docker container once an admin sets it up on the Jellyfin tab (pulls the official jellyfin/jellyfin image, roughly 700 MB, unless the internet is turned off).",
+  "Runs the docker CLI on your machine to create, start, stop, and recreate that container. Only an admin starts or stops it, on the Jellyfin tab; voice and chat only report whether it is running.",
+  "Until its admin account is created on the Jellyfin tab, the server can be reached from the Domovoi server only (programs on that machine, not other devices or containers) and has no media folders. A new Jellyfin's first account is its administrator. On a Linux Docker Engine older than 28 it is not started for setup.",
+  "Once set up, it mounts the media folders you configure (and, if enabled, your Domovoi music folder) read-only, and is reachable by other devices on your LAN on its configured port (default 8096).",
+]
+
+[web]
+scripts = ["web/static/jellyfin.jsx"]
+
+[[web.pages]]
+# The route is the plugin slug, NOT `videos`: the core dashboard owns
+# #videos and resolves core routes before plugin pages, so a plugin
+# page declared there is unreachable (F-P002).
+route = "jellyfin"
+page = "JellyfinPage"
+nav_label = "Jellyfin"
+nav_icon = "web/static/icon.svg"
+nav_order = 55
+
+[[realtime]]
+notify_channel = "plugin_jellyfin_server_changed"
+realtime_channel = "jellyfin.server"
+snapshot = "snapshot_server"
+
+[assets]
+migrations_dir = "migrations"
