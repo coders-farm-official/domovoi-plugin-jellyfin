@@ -46,10 +46,15 @@ def _live_again():
     server.end_uninstall()
 
 
-def _inspect(*containers: tuple[str, list[tuple[str, str, str]]]) -> str:
+PLUGIN = {"org.domovoi.plugin": "jellyfin"}
+
+
+def _inspect(*containers: tuple[str, list[tuple[str, str, str]]],
+             labels: dict[str, str] | None = None) -> str:
     """``docker inspect`` JSON: (name, [(type, name-or-source, destination)])."""
     return json.dumps([
-        {"Name": "/" + name, "Mounts": [
+        {"Name": "/" + name, "Config": {"Labels": dict(PLUGIN if labels is None else labels)},
+         "Mounts": [
             {"Type": t, "Name": n if t == "volume" else "", "Source": n, "Destination": d}
             for t, n, d in mounts]}
         for name, mounts in containers
@@ -101,6 +106,8 @@ def _ours_running(docker: FakeDocker) -> None:
         ("volume", "someone-elses-volume", "/extra"),
     ])), "")
     docker.answers[("network", "ls")] = (0, "domovoi-jellyfin-net\n", "")
+    docker.answers[("network", "inspect")] = (0, json.dumps(
+        [{"Name": "domovoi-jellyfin-net", "Labels": PLUGIN}]), "")
 
 
 def _ran() -> dict:
@@ -131,10 +138,17 @@ def upgraded_house():
     docker_names.reset_for_tests()
 
 
+def _claimed(docker: FakeDocker) -> None:
+    """The adopted set's claim volume in Docker is this house's (names.claim)."""
+    docker.answers[("volume", "inspect")] = (
+        0, json.dumps({"org.domovoi.house": "1a2b3c4d"}), "")
+
+
 def _acting(docker: FakeDocker) -> list[str]:
     """The calls that act (on SDK 1.27 the plugin first looks at the
-    container under the bare name, names.py)."""
-    return [f for f in docker.firsts() if not f.startswith("inspect --type")]
+    container under the bare name, names.py, and at its claim volume)."""
+    return [f for f in docker.firsts()
+            if not f.startswith(("inspect --type", "volume inspect", "network inspect"))]
 
 
 def _never_media(docker: FakeDocker) -> None:
@@ -147,11 +161,12 @@ def _never_media(docker: FakeDocker) -> None:
 async def test_keep_stops_and_removes_only_the_labelled_container(stub_sdk, docker):
     _ours_running(docker)
     await uninstall.run(stub_sdk, "keep")
-    ps, stop, rm = docker.calls
+    ps, look, stop, rm = docker.calls
     assert ps[:2] == ("ps", "-a") and LABEL_FILTER in ps
+    assert look == ("inspect", "--type", "container", "domovoi-jellyfin")
     assert stop == ("stop", "--time", "10", "domovoi-jellyfin")
     assert rm == ("rm", "domovoi-jellyfin")
-    assert not any(c[0] in ("volume", "network", "inspect") for c in docker.calls)
+    assert not any(c[0] in ("volume", "network") for c in docker.calls)
     _never_media(docker)
 
 
@@ -159,13 +174,13 @@ async def test_purge_also_deletes_its_volumes_and_network(stub_sdk, docker):
     _ours_running(docker)
     await uninstall.run(stub_sdk, "purge")
     assert docker.firsts() == ["ps -a", "inspect --type", "stop --time", "rm domovoi-jellyfin",
-                               "volume rm", "network ls", "network rm"]
+                               "volume rm", "network ls", "network inspect", "network rm"]
     vol_rm = docker.calls[4]
     # Only what the container had at /config and /cache, in one call.
     assert vol_rm == ("volume", "rm", "domovoi-jellyfin-config", "domovoi-jellyfin-cache")
     net_ls = docker.calls[5]
     assert LABEL_FILTER in net_ls
-    assert docker.calls[6] == ("network", "rm", "domovoi-jellyfin-net")
+    assert docker.calls[7] == ("network", "rm", "domovoi-jellyfin-net")
     _never_media(docker)
 
 
@@ -178,6 +193,7 @@ async def test_nothing_labelled_means_nothing_touched(stub_sdk, docker):
 
 async def test_a_core_container_is_never_touched_even_if_labelled(stub_sdk, docker):
     docker.answers[("ps",)] = (0, "domovoi-postgres\ndomovoi-jellyfin\n", "")
+    docker.answers[("inspect",)] = (0, _inspect(("domovoi-jellyfin", [])), "")
     await uninstall.run(stub_sdk, "keep")
     assert ("stop", "--time", "10", "domovoi-jellyfin") in docker.calls
     assert not any("domovoi-postgres" in c for args in docker.calls[1:] for c in args)
@@ -192,6 +208,8 @@ async def test_purge_after_the_container_was_removed_by_hand(live_sdk, docker):
             "UPDATE plugin_jellyfin.jellyfin_server SET container_name = 'domovoi-jellyfin', "
             "mounts_signature = 'image=x|label=org.domovoi.plugin' WHERE id = 1"))
     docker.answers[("volume", "ls")] = (0, "domovoi-jellyfin-config\nother\n", "")
+    docker.answers[("volume", "inspect")] = (0, json.dumps(
+        [{"Name": "domovoi-jellyfin-config", "Labels": PLUGIN}]), "")
     await uninstall.run(live_sdk, "purge")
     assert ("volume", "rm", "domovoi-jellyfin-config") in docker.calls
     assert not any(c[:1] in (("stop",), ("rm",)) for c in docker.calls)
@@ -211,8 +229,10 @@ async def test_purge_never_guesses_volumes_from_an_unlabelled_record(live_sdk, d
 
 def test_the_docker_calls_fit_the_core_budget():
     u = uninstall
-    worst = (u.SETTLE_SEC + 5 + 5 + u.LIST_SEC + u.INSPECT_SEC + u.STOP_SEC + u.RM_SEC
-             + u.LIST_SEC + u.VOLUME_RM_SEC + u.LIST_SEC + u.NETWORK_RM_SEC)
+    claim_look = 20.0       # names.claim: a volume inspect (10 s) for the current set and an old one
+    worst = (u.SETTLE_SEC + 5 + 5 + claim_look + u.LIST_SEC + u.INSPECT_SEC + u.STOP_SEC
+             + u.RM_SEC + u.VOLUME_RM_SEC + u.LIST_SEC + u.LIST_SEC + u.NETWORK_RM_SEC
+             + u.CLAIM_RM_SEC)
     assert worst < 180
     assert u.STOP_SEC > u.STOP_GRACE_SEC + 15
 
@@ -232,7 +252,7 @@ async def test_a_docker_timeout_is_a_plain_failure(stub_sdk, docker):
     _ours_running(docker)
     docker.raise_on = ("stop",)
     docker.exc = asyncio.TimeoutError()
-    with pytest.raises(uninstall.CleanupError, match="docker stop did not finish within 45 seconds"):
+    with pytest.raises(uninstall.CleanupError, match="docker stop did not finish within 30 seconds"):
         await uninstall.run(stub_sdk, "keep")
 
 
@@ -414,6 +434,7 @@ async def test_cleanup_only_register_registers_the_hook_and_nothing_else(tmp_pat
 async def test_disabled_plugin_cleanup_through_the_core(docker, upgraded_house):
     bootstrap.register_nvidia_dlls()
     _ours_running(docker)
+    _claimed(docker)
     result = await LOADER.uninstall_cleanup(
         "jellyfin", "purge", declared=True, install_dir=PLUGIN_ROOT, **_ran())
     assert result is not None and result.ok, result
@@ -431,10 +452,13 @@ async def test_enabled_plugin_cleanup_through_the_core(docker, upgraded_house):
                              update_registry_status=False)
     assert not server.uninstalling()               # a live register() is live
     _ours_running(docker)
+    _claimed(docker)
     result = await LOADER.uninstall_cleanup(
         "jellyfin", "keep", declared=True, install_dir=PLUGIN_ROOT, **_ran())
     assert result is not None and result.ok, result
+    # A keep leaves the volumes, so the claim stays with them.
     assert _acting(docker) == ["ps -a", "stop --time", "rm domovoi-jellyfin"]
+    assert ("volume", "rm", "domovoi-jellyfin-claim") not in docker.calls
     assert "jellyfin" not in LOADER.loaded
     assert WORKERS.worker_names("jellyfin") == {}
 
@@ -443,6 +467,7 @@ async def test_enabled_plugin_cleanup_through_the_core(docker, upgraded_house):
 @requires_db
 async def test_a_docker_failure_reaches_the_admin(docker, upgraded_house):
     bootstrap.register_nvidia_dlls()
+    _claimed(docker)
     docker.answers[("ps",)] = (1, "", "Cannot connect to the Docker daemon. Is the docker daemon running?\n")
     result = await LOADER.uninstall_cleanup(
         "jellyfin", "keep", declared=True, install_dir=PLUGIN_ROOT, **_ran())

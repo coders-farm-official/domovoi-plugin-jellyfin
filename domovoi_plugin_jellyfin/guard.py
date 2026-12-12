@@ -71,6 +71,8 @@ async def expectation(sdk: PluginSDK) -> Any:
         return ContainerExpectation.unmanaged("waiting for an admin to set the server up")
     if row.get("last_error") == disclosure.FOREIGN_CONTAINER:
         return ContainerExpectation.unmanaged("a container with this name isn't Domovoi's")
+    if disclosure.is_claimed_elsewhere(row.get("last_error")):
+        return ContainerExpectation.unmanaged("the container with this name is another house's")
     stopped = row.get("desired_state") == "stopped"
     busy = server.reconciling() or (
         not stopped and (name != wanted_name or image != wanted_image)

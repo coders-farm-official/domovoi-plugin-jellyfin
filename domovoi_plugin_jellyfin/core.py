@@ -204,10 +204,17 @@ def _build_core_router(sdk: PluginSDK) -> APIRouter:
             name = names.container_name(str(sdk.config.container_name))
         except names.NotSettled:
             raise HTTPException(status_code=409, detail=disclosure.NAMES_WAITING) from None
-        if await provision.container_state(name) is not None and not await server.owns_container(
-            name, await server.read_row(sdk)
-        ):
-            raise HTTPException(status_code=409, detail=disclosure.FOREIGN_CONTAINER)
+        try:
+            if await provision.container_state(name) is not None and not await server.owns_container(
+                name, await server.read_row(sdk)
+            ):
+                raise HTTPException(status_code=409, detail=disclosure.FOREIGN_CONTAINER)
+            # An adopted (bare) name must be this house's in Docker too.
+            await names.require_claim(name)
+        except names.NotSettled:
+            raise HTTPException(status_code=409, detail=disclosure.NAMES_WAITING) from None
+        except names.ClaimRefused as e:
+            raise HTTPException(status_code=409, detail=str(e)) from None
         await provision.remove_container(name)
         await server.request_setup(sdk)
         server.refresh_soon(sdk, reason="api_recreate")

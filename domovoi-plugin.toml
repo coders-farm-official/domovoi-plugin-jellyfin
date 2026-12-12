@@ -7,7 +7,7 @@
 [plugin]
 slug = "jellyfin"
 name = "Jellyfin Video Server"
-version = "1.2.0"
+version = "1.2.1"
 publisher = "Coders Farm"
 license = "MIT"
 description = "Runs a Jellyfin media server on the Domovoi server (provisioned automatically as a Docker container), adds a Jellyfin tab to the dashboard with live server status and one-click access to the Jellyfin UI, and answers 'is the video server running' by voice. Starting and stopping the server is for an admin, on the Jellyfin tab."

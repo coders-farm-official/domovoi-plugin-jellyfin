@@ -86,8 +86,13 @@ PIDS_LIMIT = 2048
 KEPT_CAPABILITIES = ("CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID")
 
 # Settings that reach the docker CLI as arguments (R7-JELLYFIN-8).
-# Docker's own container-name rule, and the manifest's image-reference shape.
-CONTAINER_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\Z")
+# Docker's own container-name rule is 128 characters; the core's rule for every
+# name this plugin gives it (docker_names._NAME_RE, 111) applies to each name
+# derived from the setting too (names.bases: "-config", "-cache", "-net"; the
+# claim volume "-claim" is shorter), so the longest setting is 111 - 7 = 104.
+# A longer one is refused at the setting, never raised later.
+# The manifest's image-reference shape.
+CONTAINER_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,103}\Z")
 IMAGE_REF_RE = re.compile(r"^[a-z0-9][A-Za-z0-9._/:-]{0,254}(@sha256:[0-9a-f]{64})?\Z")
 MEMORY_RE = re.compile(r"^[1-9][0-9]{0,5}[mg]\Z")
 MIN_MEMORY_MB = 256
@@ -192,14 +197,18 @@ async def _run_docker(*args: str, timeout: float = 60.0) -> tuple[int, str, str]
 
 
 async def container_state(name: str) -> tuple[str, datetime | None] | None:
-    """Return ``(State.Status, State.StartedAt)`` or None if the
-    container doesn't exist (or docker is unreachable)."""
-    rc, out, _ = await _run_docker(
+    """Return ``(State.Status, State.StartedAt)``, or None if the container
+    doesn't exist. Docker not answering is not "no container": raises
+    :class:`names.NotSettled` (do nothing this pass)."""
+    rc, out, err = await _run_docker(
         "inspect", "-f", "{{.State.Status}}|{{.State.StartedAt}}", name,
         timeout=10.0,
     )
     if rc != 0:
-        return None
+        if names._absent(err):
+            return None
+        raise names.NotSettled(
+            "Docker didn't answer: " + ((err or "").strip()[:160] or f"exit {rc}"))
     raw = out.strip()
     if not raw:
         return None
@@ -523,8 +532,10 @@ async def create_container(
     present = await image_present(image)
     if not present:
         _require_internet("the Jellyfin server image")
-    await ensure_network(name, labels)
+    # Settled before anything is made: an identity that turns unknown here
+    # raises, it never makes an unlabelled network or volume.
     volume_labels = names.volume_labels(name) if labels else {}
+    await ensure_network(name, labels)
     if volume_labels:
         # This house's label on its volumes too (SDK 1.27): made here, before
         # `docker run` would make them unlabelled. The house label only

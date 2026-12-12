@@ -13,6 +13,7 @@ Stdlib only: the web process imports this module too.
 
 from __future__ import annotations
 
+import re
 from urllib.parse import urlsplit, urlunsplit
 
 NO_DOCKER = "docker CLI not found on PATH — cannot manage the Jellyfin container"
@@ -23,7 +24,10 @@ MOUNT_FAILED = "A media folder couldn't be mounted. Check the Media folders sett
 DOCKER_DOWN = "Docker isn't answering."
 DISK_FULL = "The disk is full."
 OTHER = "The container couldn't be created or started. The core's log has Docker's message."
-BAD_NAME = "The container name setting isn't a valid Docker container name."
+BAD_NAME = (
+    "The container name setting isn't a valid Docker container name (letters, "
+    "digits, - _ and ., at most 104 characters)."
+)
 RESERVED_NAME = "The container name setting names one of Domovoi's own containers."
 BAD_IMAGE = "The Docker image setting isn't a valid image reference."
 FOREIGN_CONTAINER = (
@@ -43,6 +47,43 @@ NAMES_WAITING = (
     "Waiting until this house's name for the Jellyfin container is settled "
     "(Domovoi is still starting, or Docker isn't answering)."
 )
+
+
+
+def claimed_elsewhere(name: str) -> str:
+    """The bare-named container this house adopted is claimed in Docker by
+    another house (names.claim): this house leaves it alone."""
+    return (
+        f"The Jellyfin container '{name}' on this machine belongs to another "
+        "Domovoi house, so this house leaves it alone. To run this house's own "
+        "Jellyfin, change the Container name setting."
+    )
+
+
+def old_holds_port(name: str, port: int | str) -> str:
+    """This house's new container can't take its port because the older
+    bare-named one still holds it, and that one is not treated as this
+    house's (a doubt is a no)."""
+    return (
+        f"The Jellyfin container '{name}' from before is still using port {port}, "
+        "and this house doesn't treat it as its own. If it is this house's, "
+        f"remove it by hand (docker rm -f {name}); otherwise change the Jellyfin "
+        "port setting."
+    )
+
+
+# The two messages above carry a container name, so they are matched by shape.
+_DYNAMIC = re.compile(
+    r"The Jellyfin container '[A-Za-z0-9_.\-]{1,128}' "
+    r"(on this machine belongs to another Domovoi house[^\n]{0,200}"
+    r"|from before is still using port \d{1,5}[^\n]{0,500})\Z"
+)
+
+
+def is_claimed_elsewhere(message: str | None) -> bool:
+    return bool(message) and "belongs to another Domovoi house" in message \
+        and bool(_DYNAMIC.match(message))
+
 
 # Messages the plugin writes itself: shown as they are.
 KNOWN = frozenset({
@@ -84,7 +125,7 @@ def public_error(message: str | None) -> str | None:
     as a fixed reason."""
     if not message:
         return None
-    if message in KNOWN:
+    if message in KNOWN or _DYNAMIC.match(message):
         return message
     return classify(message)
 

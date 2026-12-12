@@ -141,7 +141,9 @@ class Docker:
 
     def __init__(self, containers: dict[str, dict[str, Any]] | None = None, *,
                  ps: str = "", volumes: str = "", networks: str = "",
-                 down: bool = False) -> None:
+                 down: bool = False, claims: dict[str, dict[str, str]] | None = None) -> None:
+        # Volumes that exist (name -> labels): the claim volume among them.
+        self.vols: dict[str, dict[str, str]] = dict(claims or {})
         self.containers = containers or {}
         self.ps, self.volumes, self.networks = ps, volumes, networks
         self.down = down
@@ -151,6 +153,16 @@ class Docker:
         self.calls.append(args)
         if self.down:
             return 1, "", "Cannot connect to the Docker daemon. Is the docker daemon running?\n"
+        if args[:3] == ("inspect", "--type", "container") and "--format" not in args:
+            # The uninstall's one look: Docker's full JSON, labels as an object.
+            items = []
+            for n in args[3:]:
+                info = self.containers.get(n)
+                if info is None:
+                    return 1, "", f"Error: No such container: {n}\n"
+                items.append({"Name": "/" + n, "Config": {"Labels": info["labels"]},
+                              "Mounts": info["mounts"]})
+            return 0, json.dumps(items), ""
         if args[:1] == ("inspect",):
             info = self.containers.get(args[-1])
             if info is None:
@@ -162,15 +174,32 @@ class Docker:
                 return 0, json.dumps(info["labels"]), ""
             return 0, json.dumps(info), ""
         if args[:2] == ("ps", "-a"):
-            return 0, self.ps, ""
+            return 0, "".join(l.partition("|")[0] + "\n" for l in self.ps.splitlines()), ""
         if args[:2] == ("volume", "ls"):
             return 0, self.volumes, ""
         if args[:2] == ("network", "ls"):
-            return 0, self.networks, ""
+            return 0, "".join(l.partition("|")[0] + "\n" for l in self.networks.splitlines()), ""
+        if args[:2] == ("network", "inspect") and args[2:] and self.networks:
+            known = {l.partition("|")[0]: dict(kv.partition("=")[::2] for kv in l.partition("|")[2].split(",") if kv)
+                     for l in self.networks.splitlines()}
+            return 0, json.dumps([{"Name": n, "Labels": known[n]} for n in args[2:] if n in known]), ""
         if args[:2] == ("network", "inspect"):
             return 1, "", f"Error: network {args[-1]} not found\n"
         if args[:2] == ("volume", "inspect"):
-            return 1, "", f"Error: no such volume: {args[-1]}\n"
+            vol = self.vols.get(args[-1])
+            if vol is None:
+                return 1, "", f"Error response from daemon: get {args[-1]}: no such volume\n"
+            return 0, (json.dumps(vol) if "--format" in args else "[]"), ""
+        if args[:2] == ("volume", "create"):
+            # Docker: creating a name that exists succeeds and keeps its labels.
+            labels = {a.partition("=")[0]: a.partition("=")[2]
+                      for a in args if "=" in a and not a.startswith("-")}
+            self.vols.setdefault(args[-1], labels)
+            return 0, args[-1] + "\n", ""
+        if args[:2] == ("volume", "rm"):
+            for v in args[2:]:
+                self.vols.pop(v, None)
+            return 0, "", ""
         return 0, "", ""
 
     def acting(self) -> list[tuple[str, ...]]:
@@ -228,7 +257,10 @@ async def test_the_houses_container_is_adopted_unchanged(monkeypatch):
     assert ctx.adopt_calls == [(tuple(names.bases(BARE)), True, "jellyfin")]
     assert names.bases(BARE) == [BARE, f"{BARE}-config", f"{BARE}-cache", f"{BARE}-net"]
     assert names.labels(BARE) == {}
-    assert docker.acting() == []
+    # Nothing of the container's is touched; only the claim is made.
+    assert [c[:2] for c in docker.acting()] == [("volume", "create")]
+    assert docker.acting()[0][-1] == f"{BARE}-claim"
+    assert docker.vols[f"{BARE}-claim"][docker_names.HOUSE_LABEL] == SFX
 
 
 async def test_a_set_up_house_with_media_is_adopted(monkeypatch):
@@ -271,7 +303,7 @@ async def test_an_upgraded_house_converges_without_recreating(live_sdk, monkeypa
     docker = Docker({BARE: _container()})
     monkeypatch.setattr(provision, "_run_docker", docker)
     assert await server.reconcile(live_sdk) == "ok"
-    assert docker.acting() == []
+    assert [c[:2] for c in docker.acting()] == [("volume", "create")]    # the claim only
     row = await server.read_row(live_sdk)
     assert row["mounts_signature"] == sig and row["container_name"] == BARE
     assert ctx.legacy_decision("jellyfin") is True
@@ -361,18 +393,10 @@ async def test_a_second_houses_uninstall_removes_only_its_own(stub_sdk, monkeypa
         ps=_ls((BARE, PLUGIN_LABEL), (mine, {**PLUGIN_LABEL, **house})),
         networks=_ls((f"{BARE}-net", PLUGIN_LABEL), (f"{mine}-net", {**PLUGIN_LABEL, **house})),
     )
-    inspected = json.dumps([{"Name": "/" + mine, "Mounts": [
+    docker.containers[mine]["mounts"] = [
         {"Type": "volume", "Name": f"{mine}-config", "Destination": "/config"},
-        {"Type": "volume", "Name": f"{mine}-cache", "Destination": "/cache"}]}])
-    real = docker.__call__
-
-    async def run(*args, timeout=60.0):
-        if args[:3] == ("inspect", "--type", "container") and "--format" not in args:
-            docker.calls.append(args)
-            return 0, inspected, ""
-        return await real(*args, timeout=timeout)
-
-    monkeypatch.setattr(provision, "_run_docker", run)
+        {"Type": "volume", "Name": f"{mine}-cache", "Destination": "/cache"}]
+    monkeypatch.setattr(provision, "_run_docker", docker)
     monkeypatch.setattr(provision, "docker_available", lambda: True)
     await uninstall.run(stub_sdk, "purge")
     acting = docker.acting()
@@ -389,11 +413,13 @@ async def test_an_adopted_houses_uninstall_removes_its_bare_container(stub_sdk, 
     ctx.decisions["jellyfin"] = (True, tuple(names.bases(BARE)))
     names.bind(ctx)
     docker = Docker({BARE: _container()}, ps=_ls((BARE, PLUGIN_LABEL)),
-                    networks=_ls((f"{BARE}-net", PLUGIN_LABEL)))
+                    networks=_ls((f"{BARE}-net", PLUGIN_LABEL)),
+                    claims={f"{BARE}-claim": {docker_names.HOUSE_LABEL: SFX}})
     monkeypatch.setattr(provision, "_run_docker", docker)
     monkeypatch.setattr(provision, "docker_available", lambda: True)
     await uninstall.run(stub_sdk, "keep")
     assert ("rm", BARE) in docker.acting()
+    assert f"{BARE}-claim" in docker.vols            # a keep leaves the volumes: the claim stays
 
 
 # ─── not settled: nothing is decided or touched ─────────────────────────────

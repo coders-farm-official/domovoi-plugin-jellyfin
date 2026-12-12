@@ -29,6 +29,17 @@ no secret of this house's to compare; the record is what this house knows.
 When in doubt the answer is no: a new suffixed container beside the old
 one is safe, adopting another house's is not.
 
+**A claim in Docker.** The plugin's row and the core's adoption record are
+carried by every house restored from the same backup, so they prove nothing
+about who owns an adopted (bare-named) set. Docker can: a small labelled
+volume, ``<name>-claim``, carries the house label of the house that claimed
+the set (:func:`claim`). It is made at adoption, and checked before every
+action that stops, removes or replaces an adopted object
+(:func:`require_claim`); a set whose claim is another house's is left alone
+and the admin is told. A house that adopted before this check existed makes
+the claim the first time it acts. Suffixed, labelled objects need no claim:
+their own label says whose they are.
+
 While the house doesn't know its identity yet (SDK 1.27 at boot), or Docker
 doesn't answer the look, :class:`NotSettled` is raised: nothing is
 created, stopped or removed, and the next pass tries again. On an older
@@ -41,7 +52,14 @@ import json
 import logging
 from typing import Any
 
+from domovoi_plugin_jellyfin import disclosure
+
 log = logging.getLogger(__name__)
+
+#: The label the core puts on every object a 1.6.0 house makes
+#: (docker_names.HOUSE_LABEL). Spelled out for an older core, which has no
+#: such module and never writes it.
+_HOUSE_LABEL = "org.domovoi.house"
 
 #: The adoption decision's name.
 GROUP = "jellyfin"
@@ -50,6 +68,11 @@ GROUP = "jellyfin"
 class NotSettled(RuntimeError):
     """The container's name can't be told yet. Create, stop and remove
     nothing."""
+
+
+class ClaimRefused(RuntimeError):
+    """The adopted set is claimed in Docker by another house. ``str()`` is
+    the sentence the admin reads."""
 
 
 _CTX: Any = None
@@ -93,6 +116,8 @@ def container_name(setting: str) -> str:
         return _CTX.docker_name(setting)
     except _identity_unknown() as e:
         raise NotSettled(f"this house's identity isn't known yet ({e})") from None
+    except ValueError as e:
+        raise NotSettled(f"the core can't use this Docker name ({e})") from None
 
 
 def labels(name: str) -> dict[str, str]:
@@ -107,8 +132,10 @@ def labels(name: str) -> dict[str, str]:
     try:
         # Everything the core stamps (the house, and its home once known).
         return dict(_CTX.docker_labels())
-    except _identity_unknown():
-        return {}
+    except _identity_unknown() as e:
+        # Never "no labels" for a name that should carry them: an object made
+        # now would be unlabelled for good.
+        raise NotSettled(f"this house's identity isn't known yet ({e})") from None
 
 
 def volume_labels(name: str) -> dict[str, str]:
@@ -123,8 +150,8 @@ def volume_labels(name: str) -> dict[str, str]:
     if getter is not None:
         try:
             return dict(getter())
-        except _identity_unknown():
-            return {}
+        except _identity_unknown() as e:
+            raise NotSettled(f"this house's identity isn't known yet ({e})") from None
     from domovoi import docker_names  # SDK 1.27
 
     return {k: v for k, v in full.items() if k == docker_names.HOUSE_LABEL}
@@ -133,16 +160,18 @@ def volume_labels(name: str) -> dict[str, str]:
 def owned(name: str, object_labels: dict[str, str] | None) -> bool:
     """Whether a container, volume or network carrying the plugin's label
     is this house's to stop or remove. On an older core every one is, as
-    before."""
+    before, except one that carries a house label: an older core never
+    writes it, so it is certainly another house's."""
     if not supported():
-        return True
+        return _HOUSE_LABEL not in (object_labels or {})
     return bool(_CTX.docker_owned(name, object_labels or {}))
 
 
 def foreign(object_labels: dict[str, str] | None) -> bool:
-    """Labelled for ANOTHER house (never this one's, whatever its name)."""
+    """Labelled for ANOTHER house (never this one's, whatever its name). On
+    an older core any house label is another house's (it never writes one)."""
     if not supported():
-        return False
+        return _HOUSE_LABEL in (object_labels or {})
     from domovoi import docker_names  # SDK 1.27
 
     house = (object_labels or {}).get(docker_names.HOUSE_LABEL)
@@ -160,6 +189,15 @@ async def ensure(sdk: Any, row: dict[str, Any] | None) -> str:
         except _identity_unknown() as e:
             raise NotSettled(f"this house's identity isn't known yet ({e})") from None
         ours = await _judge(setting, row)
+        made = False
+        # A house the core has proved to be a copy can't adopt (legacy_adoptable,
+        # read-only; a core without it is asked as before): make no claim, put
+        # no mark in Docker at all, and let adopt_legacy decline.
+        adoptable = getattr(_CTX, "legacy_adoptable", lambda: True)()
+        if ours and adoptable is not False:
+            # The record says so; Docker must too (:func:`claim`). Another
+            # house's claim makes it "not ours", recorded like any other no.
+            ours, made = await _claim(setting)
         if not ours:
             # A "no" is recorded for good: only once Docker has answered
             # (a daemon that is down must not read as "nothing there").
@@ -168,9 +206,23 @@ async def ensure(sdk: Any, row: dict[str, Any] | None) -> str:
             stood = await _CTX.adopt_legacy(bases(setting), ours, group=GROUP)
         except _identity_unknown() as e:
             raise NotSettled(f"this house's identity isn't known yet ({e})") from None
+        except ValueError as e:
+            # The core refused the names (provision.container_name_problem
+            # keeps a setting from getting here): a plain message, not a raise.
+            raise NotSettled(f"the core can't use these Docker names ({e})") from None
+        if made and not stood:
+            # The core declined for its own reason (a house it has proved to be
+            # a copy records "no" whatever is asked): the claim made a moment
+            # ago must not stay behind with this house's label, or the original
+            # house would be refused its own Jellyfin.
+            await release_own_claim(setting)
         log.info("jellyfin: the Jellyfin container's Docker name: %s",
                  "the existing container is this house's, kept as it is" if stood
                  else "this house's own (suffixed) name")
+    elif supported() and _CTX.legacy_decision(GROUP) is False:
+        # A claim left on the bare set with this house's label by an earlier
+        # pass (the decision was recorded "no" after the claim was made).
+        await release_own_claim(setting)
     return container_name(setting)
 
 
@@ -289,3 +341,187 @@ def _shape_matches(info: dict[str, Any], signature: str) -> bool:
             return False
         live.add((docker_names.host_path(source), str(mount.get("Destination"))))
     return live == wanted
+
+
+# ─── the claim: a Docker object only one house can own ────────────────────
+
+def adopted() -> bool:
+    """This house kept the container under the setting's bare name
+    (SDK 1.27)."""
+    return supported() and _CTX.legacy_decision(GROUP) is True
+
+
+def claim_name(setting: str) -> str:
+    from domovoi_plugin_jellyfin import provision
+
+    return f"{provision.safe_segment(setting)}-claim"
+
+
+async def _claim_house(volume: str) -> tuple[bool, str | None]:
+    """``(exists, house label)`` of the claim volume. Raises
+    :class:`NotSettled` when Docker doesn't answer."""
+    from domovoi_plugin_jellyfin import provision
+
+    try:
+        rc, out, err = await provision._run_docker(
+            "volume", "inspect", "--format", "{{json .Labels}}", "--", volume, timeout=10.0)
+    except (OSError, TimeoutError) as e:
+        raise NotSettled(f"Docker didn't answer ({e})") from None
+    if rc != 0:
+        low = (err or "").lower()
+        if "no such volume" in low and "docker.sock" not in low and "connect" not in low:
+            return False, None
+        raise NotSettled("Docker didn't answer: " + ((err or "").strip()[:160] or f"exit {rc}"))
+    try:
+        found = json.loads((out or "").strip() or "null") or {}
+    except ValueError:
+        raise NotSettled("Docker's answer about the claim volume couldn't be read") from None
+    if not isinstance(found, dict):
+        found = {}
+    house = found.get(_HOUSE_LABEL)
+    return True, (str(house) if house else None)
+
+
+def _claim_labels() -> dict[str, str]:
+    from domovoi_plugin_jellyfin import provision
+
+    getter = getattr(_CTX, "docker_volume_labels", None)
+    try:
+        mine = dict(getter()) if getter is not None else {_HOUSE_LABEL: _CTX.house_suffix}
+    except _identity_unknown() as e:
+        raise NotSettled(f"this house's identity isn't known yet ({e})") from None
+    return {provision.OWNER_LABEL: provision.OWNER_VALUE, **mine}
+
+
+async def claim(setting: str) -> bool:
+    """:func:`_claim`, without saying whether this call made the volume."""
+    return (await _claim(setting))[0]
+
+
+async def release_own_claim(setting: str) -> None:
+    """Remove the claim volume of the set under ``setting`` when it carries
+    THIS house's label (another house's, or none, is never touched). Raises
+    :class:`NotSettled` when Docker doesn't answer."""
+    from domovoi_plugin_jellyfin import provision
+
+    house = _CTX.house_suffix
+    volume = claim_name(setting)
+    exists, held = await _claim_house(volume)
+    if not (exists and house and held == house):
+        return
+    try:
+        rc, _out, err = await provision._run_docker("volume", "rm", volume, timeout=15.0)
+    except (OSError, TimeoutError) as e:
+        raise NotSettled(f"Docker didn't answer ({e})") from None
+    if rc != 0:
+        raise NotSettled("Docker didn't answer: " + ((err or "").strip()[:160] or f"exit {rc}"))
+    log.info("jellyfin: removed this house's claim on %s (the set is not this house's)", setting)
+
+
+async def _claim(setting: str) -> tuple[bool, bool]:
+    """Whether the set under the bare name ``setting`` is claimed by THIS
+    house in Docker; makes the claim when there is none. The claim is a
+    volume ``<name>-claim`` labelled with the house: it exists -> ours iff
+    its house label is ours. Missing -> create it, then look again and
+    require our label: ``docker volume create`` on a name that exists
+    succeeds without changing its labels, so the second look is what decides
+    a race. Returns ``(ours, made)``: ``made`` is True when this call created
+    the volume. Raises :class:`NotSettled` when Docker doesn't answer."""
+    from domovoi_plugin_jellyfin import provision
+
+    house = _CTX.house_suffix
+    if not house:
+        raise NotSettled("this house's identity isn't known yet")
+    volume = claim_name(setting)
+    exists, held = await _claim_house(volume)
+    made = False
+    if not exists:
+        made = True
+        labels = _claim_labels()
+        try:
+            rc, _out, err = await provision._run_docker(
+                "volume", "create", *provision._label_args(labels), volume, timeout=15.0)
+        except (OSError, TimeoutError) as e:
+            raise NotSettled(f"Docker didn't answer ({e})") from None
+        if rc != 0:
+            raise NotSettled("Docker didn't answer: " + ((err or "").strip()[:160] or f"exit {rc}"))
+        exists, held = await _claim_house(volume)
+        if not exists:
+            raise NotSettled("the claim volume isn't there after it was made")
+    return held == house, made
+
+
+async def claim_held(setting: str) -> bool:
+    """Read-only: the claim volume exists and is this house's."""
+    house = _CTX.house_suffix
+    exists, held = await _claim_house(claim_name(setting))
+    return bool(exists and house and held == house)
+
+
+def needs_claim(name: str) -> bool:
+    """``name`` is a bare name this house holds only through adoption: no
+    house label can say whose it is, so Docker's claim must. A suffixed name
+    is this house's own and labelled."""
+    sfx = _CTX.house_suffix if supported() else None
+    return bool(sfx) and not name.endswith("-" + sfx)
+
+
+async def require_claim(name: str) -> None:
+    """Before an action that stops, removes, replaces or recreates the
+    container ``name`` (the name acted on, not the setting: the set's own
+    claim is asked, whatever the Container name setting says now): a bare
+    (adopted) name needs the claim to be this house's. Nothing for a
+    suffixed name or on an older core. Raises :class:`ClaimRefused` (another
+    house's claim) or :class:`NotSettled`."""
+    if needs_claim(name) and not await claim(name):
+        raise ClaimRefused(disclosure.claimed_elsewhere(name))
+
+
+_SET_SUFFIXES = ("-config", "-cache", "-net")
+
+
+def set_name(object_name: str) -> str:
+    """The container name of the set a volume (``<name>-config``,
+    ``-cache``) or network (``<name>-net``) belongs to."""
+    for suffix in _SET_SUFFIXES:
+        if object_name.endswith(suffix):
+            return object_name[: -len(suffix)]
+    return object_name
+
+
+async def owned_claimed(name: str, object_labels: dict[str, str] | None, *,
+                        container: bool = False, held: set[str] | None = None,
+                        refused: list[str] | None = None) -> bool:
+    """:func:`owned`, and for an object that is this house's only through
+    adoption (no house label) also that the claim of ITS OWN set is this
+    house's: whatever the setting says now, another house's claim keeps it
+    from being stopped or removed. ``held`` collects the sets whose claim is
+    ours, ``refused`` the ones that are another house's. Raises
+    :class:`NotSettled`."""
+    if not owned(name, object_labels):
+        return False
+    if not supported() or (object_labels or {}).get(_HOUSE_LABEL):
+        return True
+    which = name if container else set_name(name)
+    if held is not None and which in held:
+        return True                      # already looked at in this pass
+    if refused is not None and which in refused:
+        return False
+    if await claim(which):
+        if held is not None:
+            held.add(which)
+        return True
+    if refused is not None and which not in refused:
+        refused.append(which)
+    return False
+
+
+async def holds_port(setting: str, port: int) -> bool:
+    """The container under the bare name ``setting`` publishes ``port`` (for
+    the admin's message when this house's own container can't take it).
+    False when it can't be told."""
+    try:
+        info = await _inspect(setting)
+    except NotSettled:
+        return False
+    return bool(info) and str(int(port)) in _host_ports(info)

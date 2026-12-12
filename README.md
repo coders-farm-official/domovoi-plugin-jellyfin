@@ -117,7 +117,9 @@ container is this house's own: `<Container name>-<house suffix>`
 `org.domovoi.house=<suffix>`. A second Domovoi on the same machine runs its
 own Jellyfin, and uninstalling it removes only its own container, volumes
 and network (before, an uninstall removed every container carrying the
-plugin's label, the other house's too).
+plugin's label, the other house's too). On an older Domovoi an uninstall
+still removes the labelled containers it finds, but never one that carries a
+house label: an older Domovoi doesn't write one, so it is another house's.
 
 **An existing Jellyfin is kept exactly as it is.** Before its first start
 on such a core the plugin looks once at the container under the setting's
@@ -129,6 +131,23 @@ house's) this house's Jellyfin gets the new names. A Jellyfin whose
 container was already removed by an uninstall that kept its data, before
 this version, is not taken over: the new one starts fresh, and the old
 volumes stay until removed by hand.
+
+**A kept Jellyfin is claimed in Docker (1.2.1).** The plugin's own record
+and the core's adoption note can be the same in two houses (a house restored
+from another's backup carries both), so neither proves whose Jellyfin it is.
+Docker can: the house that keeps the container also makes a small labelled
+volume next to it (`domovoi-jellyfin-claim`) carrying its house label. Before
+the plugin stops, removes, replaces or recreates a kept container, its volumes
+or its network, it checks that the claim is this house's. If it is another
+house's, nothing is changed and the Jellyfin tab says the container belongs to
+another Domovoi house (change the Container name setting to run this house's
+own). A house that kept its Jellyfin under 1.2.0 makes the claim the first
+time it acts. The claim is for the set it was made for, so changing the
+Container name later never frees the old set for another house's uninstall.
+Uninstalling with "delete data" removes this house's claims last; a keep
+leaves the claim with the kept volumes. Known limits: `docker volume prune -a`
+removes an unused claim volume (the next house to act makes it again), and two
+houses that both kept the set under 1.2.0 are settled by whichever acts first. The claim records which house acted first, not which house made the set: while the original house hasn't claimed it yet (it still runs an older Domovoi or an older version of this plugin), a copy restored from its backup that runs this version first takes the set.
 
 Until the core knows the house's identity (its database not answering at
 boot), or while Docker doesn't answer, Jellyfin is not started, stopped or

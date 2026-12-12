@@ -439,13 +439,18 @@ async def _reconcile(sdk: PluginSDK) -> str:
     # nothing is touched, and the next pass tries again.
     try:
         name = await names.ensure(sdk, row)
+        # An adopted (bare) name must also be this house's in Docker before
+        # anything below stops, removes, replaces or recreates it.
+        await names.require_claim(name)
     except names.NotSettled:
-        msg = disclosure.NAMES_WAITING
+        return await _waiting(sdk, row)
+    except names.ClaimRefused as e:
+        msg = str(e)
         await _update_row(
-            sdk, {"managed": True, "last_error": msg},
-            notify_reason="names_waiting" if row["last_error"] != msg else None,
+            sdk, {"managed": True, "status": "error", "last_error": msg},
+            notify_reason="claimed_elsewhere" if row["last_error"] != msg else None,
         )
-        return "waiting"
+        return "foreign"
     try:
         state = await provision.container_state(name)
         if state is not None and not await owns_container(name, row):
@@ -540,18 +545,41 @@ async def _reconcile(sdk: PluginSDK) -> str:
         if action != "ok":
             log.info("jellyfin: container %s -> %s", name, action)
         return action
+    except names.NotSettled:
+        # Docker didn't answer a look (or the identity turned unknown): no
+        # action this pass, the next one tries again.
+        return await _waiting(sdk, row)
     except Exception as e:  # noqa: BLE001 — reconcile must never kill a tick
         # The row is served by the open status reads, so it carries a fixed
         # plain reason (R7-JELLYFIN-4); Docker's words go to the log.
         raw = f"{type(e).__name__}: {e}"
         log.warning("jellyfin: reconcile failed: %s", provision.redact_paths(raw)[:500])
         msg = disclosure.classify(raw)
+        if msg == disclosure.PORT_IN_USE and name != setting:
+            # This house's own (suffixed) container can't take its port: say so
+            # plainly when the older bare-named container is the one holding it.
+            try:
+                if await names.holds_port(setting, int(cfg.http_port)):
+                    msg = disclosure.old_holds_port(setting, int(cfg.http_port))
+            except Exception:  # noqa: BLE001 — the plain port message stands
+                pass
         await _update_row(
             sdk,
             {"status": "error", "last_error": msg},
             notify_reason="reconcile_error" if row["last_error"] != msg else None,
         )
         return "error"
+
+
+async def _waiting(sdk: PluginSDK, row: dict[str, Any]) -> str:
+    """Nothing could be told this pass (identity unknown, Docker not
+    answering): nothing is touched, and the admin reads why."""
+    msg = disclosure.NAMES_WAITING
+    await _update_row(
+        sdk, {"managed": True, "last_error": msg},
+        notify_reason="names_waiting" if row["last_error"] != msg else None,
+    )
+    return "waiting"
 
 
 # ─── observe the live server ──────────────────────────────────────────────
@@ -600,22 +628,25 @@ async def probe_and_update(sdk: PluginSDK) -> dict[str, Any] | None:
             counts = await probe.item_counts()
 
     docker_state = None
+    docker_unsure = False
     ours_running = False
     name = _settled_name(cfg)
     if (
         cfg.manage_server and provision.docker_available() and name is not None
     ):
-        docker_state = await provision.container_state(name)
+        try:
+            docker_state = await provision.container_state(name)
+        except names.NotSettled:
+            docker_unsure = True        # Docker didn't answer: not "no container"
         ours_running = (
             docker_state is not None and docker_state[0] == "running"
             and port_matches(cfg, row)
             and await owns_container(name, row)
         )
 
-    fields: dict[str, Any] = {
-        "container_state": docker_state[0] if docker_state else None,
-        "last_checked_at": _now(),
-    }
+    fields: dict[str, Any] = {"last_checked_at": _now()}
+    if not docker_unsure:
+        fields["container_state"] = docker_state[0] if docker_state else None
     if info is not None:
         fields.update(info)  # server_name / version / server_id / setup_complete
         if info.get("setup_complete") is None or not ours_running:
@@ -632,6 +663,8 @@ async def probe_and_update(sdk: PluginSDK) -> dict[str, Any] | None:
         # mere unanswered probe so the dashboard shows the real cause.
         if row["status"] == "error" and row["last_error"]:
             fields["status"] = "error"
+        elif docker_unsure:
+            fields["status"] = "offline" if cfg.manage_server else "unknown"
         else:
             fields["status"] = _classify_unanswered(
                 managed=bool(cfg.manage_server),
@@ -719,11 +752,15 @@ async def create_admin_account(sdk: PluginSDK, username: str, password: str) -> 
         # The password goes only to the plugin's own running container, never
         # to whatever else answers on the port (delta item 1).
         name = _settled_name(cfg)
-        state = (
-            await provision.container_state(name)
-            if provision.docker_available() and name is not None
-            else None
-        )
+        try:
+            state = (
+                await provision.container_state(name)
+                if provision.docker_available() and name is not None
+                else None
+            )
+        except names.NotSettled:
+            raise SetupNotPossible(
+                409, "Docker isn't answering. Try again in a minute.") from None
         if (
             state is None or state[0] != "running" or not port_matches(cfg, row)
             or not await owns_container(name, row)
